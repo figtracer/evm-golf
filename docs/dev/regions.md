@@ -33,7 +33,11 @@ changes; it does not rebuild or establish cache integrity.
 
 The checker validates the installed source revisions and Lean version, replaces
 ambient Lean import paths, and freshly compiles all embedded support modules and
-generated certificates. Each module defaults to a 45-second wall-clock limit.
+generated certificates. Modules compile in import order, and independent
+modules compile at the same time. By default the checker starts one Lean process
+per idle core, at most 8; set `EVM_GOLF_PROOF_JOBS` to choose the number.
+`environment.json` records it as `parallel_modules`. Each module defaults to a
+45-second wall-clock limit, measured from its own start.
 Use `EVM_GOLF_UPSTREAM_MODULE_TIMEOUT_SECONDS` to set an explicit limit in seconds. Failure or
 timeout leaves diagnostics without an accepted `result.json`. Installed Lean and
 upstream/dependency compiled artifacts remain trusted, like the toolchain itself;
@@ -211,7 +215,11 @@ Upstream modules default to a 45-second wall-clock limit. For an explicitly
 requested longer run, set `EVM_GOLF_UPSTREAM_MODULE_TIMEOUT_SECONDS=120`.
 The value must be a positive integer; `environment.json` records the applied
 limit. A timeout still rejects the proof. Whole-program runs also record each
-module's compilation time and axiom-audit result in `module-checks.jsonl`.
+module's start, compilation time and axiom-audit result in `module-checks.jsonl`.
+Decode facts go through `parseFast`, a binary search over the opcode byte that
+`WholeOpcodes0` to `WholeOpcodes3` prove equal to `parseInstr` on all 256 bytes.
+The kernel tries the arms of `parseInstr` one at a time, which costs up to 130 ms
+per byte, so certificates never evaluate it per instruction.
 This setting does not change the 60-second local-rewrite proof limit.
 
 Theorem `xi_certificate`: run the code-execution function Ξ from a fresh call

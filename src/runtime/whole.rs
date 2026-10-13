@@ -1077,14 +1077,23 @@ fn simple_name(op: u8) -> Option<&'static str> {
     })
 }
 
-/// Obligations per point module; each module must compile within the
-/// per-module proof budget.
-const POINTS_PER_MODULE: usize = 48;
+/// Obligations per table chunk. Each obligation proves its successor's membership by
+/// walking one chunk, so chunks stay short.
+const POINTS_PER_CHUNK: usize = 48;
+/// Table chunks per point module; each module loads the imports once and must compile
+/// within the per-module proof budget.
+const CHUNKS_PER_POINTS: usize = 4;
 /// Point chunks whose fact lists share one table module.
 const CHUNKS_PER_TABLE: usize = 8;
-const BYTES_PER_CHUNK: usize = 1024;
+/// Code chunk size. A decode fact walks at most one chunk in the kernel.
+const BYTES_PER_CHUNK: usize = 128;
+/// Chunks whose scanner states share one block module.
+const CHUNKS_PER_BLOCKS: usize = 48;
 
 const HEADER: &str = "set_option Elab.async false\nset_option maxRecDepth 131072\nset_option maxHeartbeats 4000000\nopen EvmYul EvmYul.EVM GolfUpstream GolfCountOffset GolfComposition GolfWhole\nnamespace GolfWholeCertificate\n\n";
+/// Header of the image and block modules, which import only `WholeScan` so they can
+/// compile while the rest of the library does.
+const BYTES_HEADER: &str = "set_option Elab.async false\nset_option maxRecDepth 131072\nset_option maxHeartbeats 4000000\nopen EvmYul EvmYul.EVM GolfWhole\nnamespace GolfWholeCertificate\n\n";
 
 fn nat_list(values: impl Iterator<Item = usize>) -> String {
     let items: Vec<String> = values.map(|v| v.to_string()).collect();
@@ -1132,7 +1141,7 @@ fn cover_term(start: usize, n: usize) -> String {
 
 fn render(original: &[u8], candidate: &[u8], plan: &Plan) -> Vec<(String, String)> {
     let mut modules = Vec::new();
-    let mut image = format!("import WholeUpsilon\nimport WholeShape\n{HEADER}");
+    let mut image = format!("import WholeScan\n{BYTES_HEADER}");
     for (side, code) in [("old", original), ("new", candidate)] {
         let mut names = Vec::new();
         for (i, chunk) in code.chunks(BYTES_PER_CHUNK).enumerate() {
@@ -1186,7 +1195,7 @@ fn render(original: &[u8], candidate: &[u8], plan: &Plan) -> Vec<(String, String
         .iter()
         .flat_map(|(pc, list)| (0..list.len()).map(move |i| (*pc, i)))
         .collect();
-    let chunks: Vec<&[(usize, usize)]> = entries.chunks(POINTS_PER_MODULE).collect();
+    let chunks: Vec<&[(usize, usize)]> = entries.chunks(POINTS_PER_CHUNK).collect();
     let mut place = std::collections::BTreeMap::new();
     for (k, chunk) in chunks.iter().enumerate() {
         for (i, entry) in chunk.iter().enumerate() {
@@ -1196,7 +1205,7 @@ fn render(original: &[u8], candidate: &[u8], plan: &Plan) -> Vec<(String, String
     let mut point_names = Vec::new();
     let mut table_imports = String::new();
     for (g, group) in chunks.chunks(CHUNKS_PER_TABLE).enumerate() {
-        let mut m = format!("import WholeImage\n{HEADER}");
+        let mut m = format!("import WholeUpsilon\nimport WholeShape\nimport WholeImage\n{HEADER}");
         for (j, chunk) in group.iter().enumerate() {
             let k = g * CHUNKS_PER_TABLE + j;
             for &(pc, i) in *chunk {
@@ -1267,13 +1276,33 @@ fn render(original: &[u8], candidate: &[u8], plan: &Plan) -> Vec<(String, String
             state = (k, pc);
         }
         states.push(state);
-        let prefix = |i: usize| -> Vec<usize> { locals[..i].concat() };
-        for (group, indices) in (0..chunks.len()).collect::<Vec<_>>().chunks(6).enumerate() {
+        // Jumpdests from each chunk onward, as right-nested lists: every block step checks
+        // by definition and the final comparison with the table is linear.
+        let n = chunks.len();
+        for (i, local) in locals.iter().enumerate().rev() {
+            let items = word_array(local);
+            let items = &items[1..];
+            if i + 1 == n {
+                writeln!(jumps_proof, "def {side}Suf{i} : List UInt256 := {items}").unwrap();
+            } else {
+                writeln!(
+                    jumps_proof,
+                    "def {side}Suf{i} : List UInt256 := {items} ++ {side}Suf{}",
+                    i + 1
+                )
+                .unwrap();
+            }
+        }
+        for (group, indices) in (0..chunks.len())
+            .collect::<Vec<_>>()
+            .chunks(CHUNKS_PER_BLOCKS)
+            .enumerate()
+        {
             let name = format!(
                 "WholeBlocks{}{group}",
                 if side == "old" { "Old" } else { "New" }
             );
-            let mut m = format!("import WholeImage\n{HEADER}");
+            let mut m = format!("import WholeImage\n{BYTES_HEADER}");
             for &i in indices {
                 let (k, pc) = states[i];
                 let (k2, pc2) = states[i + 1];
@@ -1289,13 +1318,11 @@ fn render(original: &[u8], candidate: &[u8], plan: &Plan) -> Vec<(String, String
             block_modules.push(name.clone());
             modules.push((name, m));
         }
-        let n = chunks.len();
         let last = n - 1;
         let (k, pc) = states[last];
         writeln!(
             jumps_proof,
-            "theorem {side}ScanT{last} : scanL {side}Tail{last} {k} {pc} {} = jumps := scan_last' {side}Scan{last} (by decide +kernel)\ntheorem {side}BoundT{last} : ∀ x ∈ {side}Tail{last}, x < 256 := {side}Bound{last}\ntheorem {side}LenT{last} : {side}Tail{last}.length = {} := {side}Len{last}",
-            word_array(&prefix(last)),
+            "theorem {side}ScanT{last} : (scanL {side}Tail{last} {k} {pc} #[]).toList = {side}Suf{last} := scan_last_list {side}Scan{last} rfl\ntheorem {side}BoundT{last} : ∀ x ∈ {side}Tail{last}, x < 256 := {side}Bound{last}\ntheorem {side}LenT{last} : {side}Tail{last}.length = {} := {side}Len{last}",
             chunks[last].len()
         )
         .unwrap();
@@ -1303,8 +1330,7 @@ fn render(original: &[u8], candidate: &[u8], plan: &Plan) -> Vec<(String, String
             let (k, pc) = states[i];
             writeln!(
                 jumps_proof,
-                "theorem {side}ScanT{i} : scanL {side}Tail{i} {k} {pc} {} = jumps := scan_block' {side}Scan{i} (by decide +kernel) {side}ScanT{}\ntheorem {side}BoundT{i} : ∀ x ∈ {side}Tail{i}, x < 256 := bound_append {side}Bound{i} {side}BoundT{}\ntheorem {side}LenT{i} : {side}Tail{i}.length = {} := length_block {side}Len{i} {side}LenT{}",
-                word_array(&prefix(i)),
+                "theorem {side}ScanT{i} : (scanL {side}Tail{i} {k} {pc} #[]).toList = {side}Suf{i} := scan_block_list {side}Scan{i} {side}ScanT{} rfl\ntheorem {side}BoundT{i} : ∀ x ∈ {side}Tail{i}, x < 256 := bound_append {side}Bound{i} {side}BoundT{}\ntheorem {side}LenT{i} : {side}Tail{i}.length = {} := length_block {side}Len{i} {side}LenT{}",
                 i + 1,
                 i + 1,
                 code.len() - i * BYTES_PER_CHUNK,
@@ -1314,7 +1340,7 @@ fn render(original: &[u8], candidate: &[u8], plan: &Plan) -> Vec<(String, String
         }
         writeln!(
             jumps_proof,
-            "theorem {side}_jumps : D_J {side}Code (UInt256.ofNat 0) = jumps := by\n  rw [show {side}Code = ofBytes {side}Bytes from rfl, dj_scan {side}Bytes {side}BoundT0 (by rw [show {side}Bytes = {side}Tail0 from rfl, {side}LenT0]; decide)]\n  exact {side}ScanT0"
+            "theorem {side}SufAll : {side}Suf0 = jumps.toList := by decide +kernel\ntheorem {side}_jumps : D_J {side}Code (UInt256.ofNat 0) = jumps := by\n  rw [show {side}Code = ofBytes {side}Bytes from rfl, dj_scan {side}Bytes {side}BoundT0 (by rw [show {side}Bytes = {side}Tail0 from rfl, {side}LenT0]; decide)]\n  exact Array.toList_inj.mp ({side}ScanT0.trans {side}SufAll)"
         )
         .unwrap();
     }
@@ -1344,30 +1370,35 @@ fn render(original: &[u8], candidate: &[u8], plan: &Plan) -> Vec<(String, String
         let (k, at) = place[&(pc, i)];
         format!("(in_chunk{k} (mem_at (l := pointsChunk{k}) {at} (x := ({pc}, F{pc}_{i})) rfl))")
     };
-    for (k, chunk) in chunks.iter().enumerate() {
+    let groups: Vec<&[&[(usize, usize)]]> = chunks.chunks(CHUNKS_PER_POINTS).collect();
+    for (g, group) in groups.iter().enumerate() {
         let mut s = format!("import WholeJumps\n{HEADER}");
-        for &(pc, i) in *chunk {
-            let obligation = &plan.analysis.obligations[&pc];
-            let fs = &plan.analysis.entries[&pc][i];
+        for (j, chunk) in group.iter().enumerate() {
+            let k = g * CHUNKS_PER_POINTS + j;
+            for &(pc, i) in *chunk {
+                let obligation = &plan.analysis.obligations[&pc];
+                let fs = &plan.analysis.entries[&pc][i];
+                writeln!(
+                    s,
+                    "theorem point_{pc}_{i} : Point HC inspected oldCode newCode jumps Q (Holds F{pc}_{i}) (UInt256.ofNat {pc}) :=\n  {}",
+                    obligation_term(pc, obligation, fs, original, &plan.jumpdests, &mem)
+                )
+                .unwrap();
+            }
             writeln!(
                 s,
-                "theorem point_{pc}_{i} : Point HC inspected oldCode newCode jumps Q (Holds F{pc}_{i}) (UInt256.ofNat {pc}) :=\n  {}",
-                obligation_term(pc, obligation, fs, original, &plan.jumpdests, &mem)
+                "\ntheorem cover{k} : ∀ p ∈ pointsChunk{k}, Point HC inspected oldCode newCode jumps Q (Holds p.2) (UInt256.ofNat p.1) :="
             )
             .unwrap();
+            for (pc, i) in *chunk {
+                writeln!(s, "  entries_cons point_{pc}_{i} <|").unwrap();
+            }
+            s.push_str("  entries_nil\n");
         }
-        writeln!(
-            s,
-            "\ntheorem cover{k} : ∀ p ∈ pointsChunk{k}, Point HC inspected oldCode newCode jumps Q (Holds p.2) (UInt256.ofNat p.1) :="
-        )
-        .unwrap();
-        for (pc, i) in *chunk {
-            writeln!(s, "  entries_cons point_{pc}_{i} <|").unwrap();
-        }
-        s.push_str("  entries_nil\nend GolfWholeCertificate\n");
-        modules.push((format!("WholePoints{k}"), s));
+        s.push_str("end GolfWholeCertificate\n");
+        modules.push((format!("WholePoints{g}"), s));
     }
-    let imports: String = (0..chunks.len())
+    let imports: String = (0..groups.len())
         .map(|i| format!("import WholePoints{i}\n"))
         .collect();
     let cover = cover_term(0, chunks.len());
@@ -1580,11 +1611,25 @@ fn obligation_term(
             i * BYTES_PER_CHUNK
         )
     };
-    let fact = |side: &str, at: usize| format!("(decode_tail {} (by decide) {K})", tail(side, at));
-    let fact2 =
-        |side: &str, at: usize| format!("(decode_tail' {} (by decide) {K})", tail2(side, at));
-    let get =
-        |side: &str, at: usize| format!("(decode_tail_getD {} (by decide) {K})", tail(side, at));
+    // Decode facts go through `parseFast`; the kernel never walks `parseInstr` here.
+    let fact = |side: &str, at: usize| {
+        format!(
+            "(decode_tail {} (by decide) (decodeL_fast {K}))",
+            tail(side, at)
+        )
+    };
+    let fact2 = |side: &str, at: usize| {
+        format!(
+            "(decode_tail' {} (by decide) (decodeL_fast {K}))",
+            tail2(side, at)
+        )
+    };
+    let get = |side: &str, at: usize| {
+        format!(
+            "(decode_tail_getD {} (by decide) (getD_fast {K}))",
+            tail(side, at)
+        )
+    };
     let old = |at: usize| fact("old", at);
     let new = |at: usize| fact("new", at);
     let dests: BTreeSet<usize> = jumpdests.iter().copied().collect();

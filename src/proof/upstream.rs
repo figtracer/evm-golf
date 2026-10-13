@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env,
     ffi::OsStr,
     fs,
@@ -11,6 +11,8 @@ use std::{
     num::NonZeroU64,
     path::{Path, PathBuf},
     process::Command,
+    sync::mpsc,
+    thread,
     time::{Duration, Instant},
 };
 
@@ -19,6 +21,8 @@ use super::{audit_axioms, run_command};
 const REVISION: &str = "047f63070309f436b66c61e276ab3b6d1169265a";
 // The curated corpus used this default. Explicit overrides are recorded in the evidence.
 const MODULE_TIMEOUT: Duration = Duration::from_secs(45);
+// At most this many Lean processes by default; each holds about 1.3 GB of imports.
+const DEFAULT_JOBS: usize = 8;
 const MODULES: &[(&str, &str, &[&str])] = &[
     (
         "Driver",
@@ -834,11 +838,38 @@ const WHOLE_MODULES: &[(&str, &str, &[&str])] = &[
         ],
     ),
     (
+        "WholeOpcodes",
+        include_str!("../../lean/upstream/WholeOpcodes.lean"),
+        &[],
+    ),
+    (
+        "WholeOpcodes0",
+        include_str!("../../lean/upstream/WholeOpcodes0.lean"),
+        &["GolfWhole.opcodes0"],
+    ),
+    (
+        "WholeOpcodes1",
+        include_str!("../../lean/upstream/WholeOpcodes1.lean"),
+        &["GolfWhole.opcodes1"],
+    ),
+    (
+        "WholeOpcodes2",
+        include_str!("../../lean/upstream/WholeOpcodes2.lean"),
+        &["GolfWhole.opcodes2"],
+    ),
+    (
+        "WholeOpcodes3",
+        include_str!("../../lean/upstream/WholeOpcodes3.lean"),
+        &["GolfWhole.opcodes3"],
+    ),
+    (
         "WholeScan",
         include_str!("../../lean/upstream/WholeScan.lean"),
         &[
             "GolfWhole.dj_scan",
             "GolfWhole.decode_ofBytes",
+            "GolfWhole.decodeL_fast",
+            "GolfWhole.getD_fast",
             "GolfWhole.write_congr",
         ],
     ),
@@ -1350,6 +1381,7 @@ fn check_output_separation(out: &Path, installation: &Path) -> Result<()> {
 pub(crate) fn verify_region(out: &Path, kind: RegionKind<'_>) -> Result<String> {
     let module_timeout =
         parse_module_timeout(env::var_os("EVM_GOLF_UPSTREAM_MODULE_TIMEOUT_SECONDS").as_deref())?;
+    let workers = parse_jobs(env::var_os("EVM_GOLF_PROOF_JOBS").as_deref())?;
     let out = out.canonicalize()?;
     let planned = match kind {
         RegionKind::ChunkedSpan(plan) => {
@@ -1500,6 +1532,7 @@ pub(crate) fn verify_region(out: &Path, kind: RegionKind<'_>) -> Result<String> 
         "lean_version": version.trim(), "lean": lean, "upstream_revision": REVISION,
         "semantics": semantics, "packages": packages, "lean_path": paths,
         "module_timeout_seconds": module_timeout.as_secs(),
+        "parallel_modules": workers,
         "claim_scope": if matches!(kind, RegionKind::Whole(_)) {
             "conditional refinement of X, Ξ, Θ and Υ for the supported opcode profile and direct calls or transactions to the owner; original success or revert and the generated theorem hypotheses are required; no revm correspondence or deployment equivalence"
         } else if matches!(kind, RegionKind::CallEntry(_, TerminalKind::Revert)) {
@@ -1766,7 +1799,7 @@ pub(crate) fn verify_region(out: &Path, kind: RegionKind<'_>) -> Result<String> 
     } else {
         None
     };
-    for (name, expected) in MODULES
+    let jobs: Vec<(String, Vec<String>)> = MODULES
         .iter()
         .chain(additional)
         .chain(span_power)
@@ -1791,41 +1824,213 @@ pub(crate) fn verify_region(out: &Path, kind: RegionKind<'_>) -> Result<String> 
             )
         })
         .chain(generated)
-    {
-        let log = out.join(format!("{name}.log"));
-        let mut command = Command::new(&lean);
+        .collect();
+    let compiler = Compiler {
+        lean: &lean,
+        out: &out,
+        search_path: &search_path,
+        module_timeout,
+    };
+    compile_modules(&compiler, &jobs, workers, measurements.as_mut())?;
+    Ok(version.trim().to_owned())
+}
+
+struct Compiler<'a> {
+    lean: &'a Path,
+    out: &'a Path,
+    search_path: &'a OsStr,
+    module_timeout: Duration,
+}
+
+/// The result of one module: compile time, whether Lean succeeded, and the audit outcome.
+struct ModuleOutcome {
+    index: usize,
+    started_ms: u128,
+    compile_ms: u128,
+    compiled: bool,
+    checked: Result<()>,
+}
+
+impl Compiler<'_> {
+    /// Compile one module within its own time limit, then audit its axiom report.
+    fn check(&self, name: &str, expected: &[String]) -> (u128, bool, Result<()>) {
+        let log = self.out.join(format!("{name}.log"));
+        let mut command = Command::new(self.lean);
         sanitize(&mut command);
         command
-            .current_dir(&out)
-            .env("LEAN_PATH", &search_path)
+            .current_dir(self.out)
+            .env("LEAN_PATH", self.search_path)
             .args(["-o", &format!("{name}.olean"), &format!("{name}.lean")]);
         let started = Instant::now();
-        let deadline = started
-            .checked_add(module_timeout)
-            .context("upstream module timeout is too large")?;
-        let compiled = run_command(&mut command, &log, deadline)
+        let compiled = started
+            .checked_add(self.module_timeout)
+            .context("upstream module timeout is too large")
+            .and_then(|deadline| run_command(&mut command, &log, deadline))
             .with_context(|| format!("upstream module {name} failed; see {}", log.display()));
         let compile_ms = started.elapsed().as_millis();
         let compilation_succeeded = compiled.is_ok();
         let checked = compiled.and_then(|()| {
-            audit_axioms(&fs::read_to_string(&log)?, &expected)
+            audit_axioms(&fs::read_to_string(&log)?, expected)
                 .with_context(|| format!("upstream axiom audit failed; see {}", log.display()))
         });
-        if let Some(measurements) = &mut measurements {
-            let record = json!({
-                "module": name,
-                "compile_ms": compile_ms,
-                "source_bytes": fs::metadata(out.join(format!("{name}.lean")))?.len(),
-                "object_bytes": fs::metadata(out.join(format!("{name}.olean"))).ok().map(|meta| meta.len()),
-                "expected_roots": expected,
-                "compilation_succeeded": compilation_succeeded,
-                "accepted": checked.is_ok()
-            });
-            writeln!(measurements, "{record}")?;
-        }
-        checked?;
+        (compile_ms, compilation_succeeded, checked)
     }
-    Ok(version.trim().to_owned())
+}
+
+/// The modules `source` imports from `names`, as indices; each must come earlier in the list.
+fn module_imports(
+    source: &str,
+    names: &BTreeMap<&str, usize>,
+    index: usize,
+    name: &str,
+) -> Result<Vec<usize>> {
+    let mut deps = Vec::new();
+    for line in source.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with("--") {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("import ") else {
+            break;
+        };
+        for import in rest.split_whitespace() {
+            if let Some(&dep) = names.get(import) {
+                ensure!(
+                    dep < index,
+                    "proof module {name} imports {import}, which is checked later"
+                );
+                deps.push(dep);
+            }
+        }
+    }
+    Ok(deps)
+}
+
+/// Check `jobs` in import order, running up to `workers` Lean processes at once. Every module
+/// keeps its own time limit and axiom audit. After the first failure no new module starts.
+fn compile_modules(
+    compiler: &Compiler<'_>,
+    jobs: &[(String, Vec<String>)],
+    workers: usize,
+    mut measurements: Option<&mut fs::File>,
+) -> Result<()> {
+    let names: BTreeMap<&str, usize> = jobs
+        .iter()
+        .enumerate()
+        .map(|(i, (name, _))| (name.as_str(), i))
+        .collect();
+    ensure!(names.len() == jobs.len(), "duplicate proof module name");
+    let deps = jobs
+        .iter()
+        .enumerate()
+        .map(|(i, (name, _))| {
+            let source = fs::read_to_string(compiler.out.join(format!("{name}.lean")))?;
+            module_imports(&source, &names, i, name)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let phase = Instant::now();
+    let mut done = vec![false; jobs.len()];
+    let mut started = vec![false; jobs.len()];
+    let mut failures: Vec<(usize, anyhow::Error)> = Vec::new();
+    thread::scope(|scope| -> Result<()> {
+        let (sender, receiver) = mpsc::channel::<ModuleOutcome>();
+        let mut running = 0;
+        loop {
+            if failures.is_empty() {
+                for i in 0..jobs.len() {
+                    if running >= workers {
+                        break;
+                    }
+                    if started[i] || !deps[i].iter().all(|&d| done[d]) {
+                        continue;
+                    }
+                    started[i] = true;
+                    running += 1;
+                    let sender = sender.clone();
+                    let (name, expected) = &jobs[i];
+                    let started_ms = phase.elapsed().as_millis();
+                    scope.spawn(move || {
+                        let (compile_ms, compiled, checked) = compiler.check(name, expected);
+                        let _ = sender.send(ModuleOutcome {
+                            index: i,
+                            started_ms,
+                            compile_ms,
+                            compiled,
+                            checked,
+                        });
+                    });
+                }
+            }
+            if running == 0 {
+                break;
+            }
+            let outcome = receiver
+                .recv()
+                .context("proof module worker stopped unexpectedly")?;
+            running -= 1;
+            let (name, expected) = &jobs[outcome.index];
+            if let Some(measurements) = measurements.as_deref_mut() {
+                let record = json!({
+                    "module": name,
+                    "started_ms": outcome.started_ms,
+                    "compile_ms": outcome.compile_ms,
+                    "source_bytes": fs::metadata(compiler.out.join(format!("{name}.lean")))?.len(),
+                    "object_bytes": fs::metadata(compiler.out.join(format!("{name}.olean"))).ok().map(|meta| meta.len()),
+                    "expected_roots": expected,
+                    "compilation_succeeded": outcome.compiled,
+                    "accepted": outcome.checked.is_ok()
+                });
+                writeln!(measurements, "{record}")?;
+            }
+            match outcome.checked {
+                Ok(()) => done[outcome.index] = true,
+                Err(error) => failures.push((outcome.index, error)),
+            }
+        }
+        Ok(())
+    })?;
+    if let Some((_, error)) = failures.into_iter().min_by_key(|(index, _)| *index) {
+        return Err(error);
+    }
+    ensure!(
+        done.iter().all(|&d| d),
+        "not every proof module was checked"
+    );
+    Ok(())
+}
+
+/// Parallel Lean processes: `EVM_GOLF_PROOF_JOBS`, or the idle cores up to 8. Every module
+/// keeps its own wall-clock limit, so a busy machine gets fewer processes.
+fn parse_jobs(value: Option<&OsStr>) -> Result<usize> {
+    match value {
+        None => {
+            let cores = thread::available_parallelism().map_or(1, |n| n.get());
+            let busy = load_average().map_or(0, |load| load.ceil() as usize);
+            Ok(cores.saturating_sub(busy).clamp(1, DEFAULT_JOBS))
+        }
+        Some(value) => {
+            let jobs = value
+                .to_str()
+                .context("EVM_GOLF_PROOF_JOBS must be UTF-8")?
+                .parse::<std::num::NonZeroUsize>()
+                .context("EVM_GOLF_PROOF_JOBS must be a positive integer")?;
+            Ok(jobs.get())
+        }
+    }
+}
+
+/// The one-minute load average, when the system reports it.
+fn load_average() -> Option<f64> {
+    let text = fs::read_to_string("/proc/loadavg").ok().or_else(|| {
+        let output = Command::new("/usr/sbin/sysctl")
+            .args(["-n", "vm.loadavg"])
+            .output()
+            .ok()?;
+        String::from_utf8(output.stdout).ok()
+    })?;
+    text.split_whitespace()
+        .find_map(|word| word.parse::<f64>().ok())
+        .filter(|load| load.is_finite() && *load >= 0.0)
 }
 
 fn check_scanner_profile(
@@ -1966,10 +2171,28 @@ fn check_checkout(path: &Path, revision: &str, out: &Path, name: &str) -> Result
 mod tests {
     use super::{
         JumpPlan, JumpTerminal, Manifest, MemoryPlan, PathLeafKind, RegionKind, SpanNode, SpanPlan,
-        TerminalKind, check_output_separation, parse_module_timeout, validate_manifest,
-        verify_region,
+        TerminalKind, check_output_separation, module_imports, parse_jobs, parse_module_timeout,
+        validate_manifest, verify_region,
     };
-    use std::{ffi::OsStr, fs};
+    use std::{collections::BTreeMap, ffi::OsStr, fs};
+
+    #[test]
+    fn module_imports_follow_the_check_order() {
+        let names = BTreeMap::from([("A", 0), ("B", 1), ("C", 2)]);
+        let source = "-- header\nimport A\nimport Mathlib B\nset_option x 1\nimport C\n";
+        assert_eq!(module_imports(source, &names, 2, "C").unwrap(), vec![0, 1]);
+        assert!(module_imports("import C\n", &names, 1, "B").is_err());
+        assert!(module_imports("import B\n", &names, 1, "B").is_err());
+    }
+
+    #[test]
+    fn proof_jobs_require_a_positive_integer() {
+        assert!(parse_jobs(None).unwrap() >= 1);
+        assert_eq!(parse_jobs(Some(OsStr::new("3"))).unwrap(), 3);
+        for value in ["0", "-1", "two", ""] {
+            assert!(parse_jobs(Some(OsStr::new(value))).is_err());
+        }
+    }
 
     #[test]
     fn module_timeout_requires_an_explicit_valid_override() {

@@ -1,4 +1,7 @@
-import EvmYul.EVM.Semantics
+import WholeOpcodes0
+import WholeOpcodes1
+import WholeOpcodes2
+import WholeOpcodes3
 set_option Elab.async false
 set_option maxRecDepth 8192
 set_option maxHeartbeats 4000000
@@ -9,11 +12,27 @@ namespace GolfWhole
 
 def width (b : Nat) : Nat := if 96 ≤ b ∧ b ≤ 127 then b - 95 else 0
 
-theorem parse_table : ∀ b : Fin 256,
-    ((parseInstr (UInt8.ofNat b.val)).map argOnNBytesOfInstr = some (width b.val)) ∧
-    ((parseInstr (UInt8.ofNat b.val) = some .JUMPDEST) = (b.val = 91)) := by
+theorem parse_fast (b : Nat) (hb : b < 256) : parseInstr (UInt8.ofNat b) = parseFast b := by
+  by_cases h0 : b < 64
+  · have := opcodes0 ⟨b, h0⟩; simp only [Nat.zero_add] at this; exact this
+  by_cases h1 : b < 128
+  · have := opcodes1 ⟨b - 64, by omega⟩; simp only at this
+    rwa [show 64 + (b - 64) = b by omega] at this
+  by_cases h2 : b < 192
+  · have := opcodes2 ⟨b - 128, by omega⟩; simp only at this
+    rwa [show 128 + (b - 128) = b by omega] at this
+  · have := opcodes3 ⟨b - 192, by omega⟩; simp only at this
+    rwa [show 192 + (b - 192) = b by omega] at this
+
+theorem fast_table : ∀ b : Fin 256,
+    ((parseFast b.val).map argOnNBytesOfInstr = some (width b.val)) ∧
+    ((parseFast b.val = some .JUMPDEST) = (b.val = 91)) := by
   decide +kernel
 
+theorem parse_table (b : Fin 256) :
+    ((parseInstr (UInt8.ofNat b.val)).map argOnNBytesOfInstr = some (width b.val)) ∧
+    ((parseInstr (UInt8.ofNat b.val) = some .JUMPDEST) = (b.val = 91)) := by
+  rw [parse_fast b.val b.isLt]; exact fast_table b
 
 def ofBytes (l : List Nat) : ByteArray := ⟨(l.map UInt8.ofNat).toArray⟩
 
@@ -189,6 +208,28 @@ theorem decode_tail_getD (l t : List Nat) (k pc : Nat) {x : Operation .EVM × Op
     (decode (ofBytes l) (UInt256.ofNat pc)).getD (.STOP, .none) = x := by
   rw [decode_ofBytes l pc small, tail_drop hk hle, h]
 
+/-- `decodeL` through `parseFast`, which the kernel evaluates in eight comparisons. -/
+def decodeF : List Nat → Option (Operation .EVM × Option (UInt256 × Nat))
+  | [] => none
+  | b :: rest => if b < 256 then (parseFast b).map fun op =>
+    (op, if argOnNBytesOfInstr op == 0 then none
+      else some (uInt256OfByteArray (ofBytes (rest.take (argOnNBytesOfInstr op))), argOnNBytesOfInstr op))
+    else none
+
+theorem decodeL_fast {l : List Nat} {x : Operation .EVM × Option (UInt256 × Nat)}
+    (h : decodeF l = some x) : decodeL l = some x := by
+  cases l with
+  | nil => simp [decodeF] at h
+  | cons b rest =>
+    by_cases hb : b < 256
+    · rw [decodeF, if_pos hb] at h
+      rw [decodeL, parse_fast b hb]; exact h
+    · rw [decodeF, if_neg hb] at h; cases h
+
+theorem getD_fast {l : List Nat} {x : Operation .EVM × Option (UInt256 × Nat)}
+    (h : decodeF l = some x) : (decodeL l).getD (.STOP, .none) = x := by
+  rw [decodeL_fast h]; rfl
+
 theorem drop_step {l t c rest : List Nat} {k n : Nat} (hk : l.drop k = t) (ht : t = c ++ rest)
     (hc : c.length = n) : l.drop (k + n) = rest := by
   rw [← List.drop_drop, hk, ht, List.drop_left' hc]
@@ -239,6 +280,32 @@ theorem scan_last' {c : List Nat} {k pc k' pc' : Nat} {acc loc acc' : Array UInt
   have := scanL_append c [] k pc acc
   rw [List.append_nil] at this
   rw [this, scanS_acc, h, ← Array.toList_inj.mp hacc]; rfl
+
+theorem scanL_acc : ∀ (l : List Nat) (k pc : Nat) (acc : Array UInt256),
+    scanL l k pc acc = acc ++ scanL l k pc #[]
+  | [], _, _, acc => by simp [scanL]
+  | b :: rest, 0, pc, acc => by
+    simp only [scanL]
+    rw [scanL_acc rest _ _ (if b = 91 then acc.push _ else acc),
+      scanL_acc rest _ _ (if b = 91 then (#[] : Array UInt256).push _ else #[])]
+    split <;> simp [Array.append_assoc]
+  | _ :: rest, k + 1, pc, acc => by
+    simp only [scanL]; exact scanL_acc rest k (pc + 1) acc
+
+/-- One block of a scan as list concatenation. Certificates name the jumpdests from each
+block onward as a right-nested list, so the kernel builds the table in linear time. -/
+theorem scan_block_list {c rest : List Nat} {k pc k' pc' : Nat} {loc : Array UInt256}
+    {r s : List UInt256} (h : scanS c k pc #[] = (k', pc', loc))
+    (next : (scanL rest k' pc' #[]).toList = r) (hs : loc.toList ++ r = s) :
+    (scanL (c ++ rest) k pc #[]).toList = s := by
+  rw [scanL_append, h, scanL_acc, Array.toList_append, next, hs]
+
+theorem scan_last_list {c : List Nat} {k pc k' pc' : Nat} {loc : Array UInt256}
+    {s : List UInt256} (h : scanS c k pc #[] = (k', pc', loc)) (hs : loc.toList = s) :
+    (scanL c k pc #[]).toList = s := by
+  have := scanL_append c [] k pc #[]
+  rw [List.append_nil] at this
+  rw [this, h]; exact hs
 
 theorem bound_append {a b : List Nat} (ha : ∀ x ∈ a, x < 256) (hb : ∀ x ∈ b, x < 256) :
     ∀ x ∈ a ++ b, x < 256 := by
@@ -309,5 +376,7 @@ theorem write_congr (o n : List Nat) (off len : ℕ) (hl : o.length = n.length)
 #print axioms dj_scan
 #print axioms write_congr
 #print axioms decode_ofBytes
+#print axioms decodeL_fast
+#print axioms getD_fast
 
 end GolfWhole
