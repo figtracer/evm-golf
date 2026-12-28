@@ -4,12 +4,13 @@
 
 | Path | Responsibility |
 | --- | --- |
-| `src/main.rs` | CLI: `inspect`, `optimize`, `verify`, plus hidden developer commands |
-| `src/runtime/project.rs` | Project manifests, proposals documents and the three workflows |
+| `src/main.rs` | CLI: `inspect`, `floor`, `optimize`, `verify`, plus hidden developer commands |
+| `src/runtime/project.rs` | Project manifests, proposals documents and the four workflows |
 | `src/runtime.rs` | Acceptance gate: rewrite selection, proof, replay, evidence |
 | `src/runtime/layout.rs` | Fixed-layout analysis and built-in rewrite families |
 | `src/runtime/search.rs` | Bounded search rounds and retry of failed batches |
 | `src/runtime/proposal_search.rs` | Bounded discovery of stack and literal windows |
+| `src/runtime/window_floor.rs` | Exhaustive search of arithmetic windows and the floor report |
 | `src/runtime/window_proposal.rs` | Symbolic window checker and generated window proofs |
 | `src/runtime/artifact.rs` | Full-image Lean certificates (layout and batch) |
 | `src/runtime/scenario.rs`, `calls.rs`, `precompile.rs` | Account fixtures and guarded revm replay |

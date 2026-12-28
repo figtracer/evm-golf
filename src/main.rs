@@ -1,6 +1,6 @@
 use anyhow::{Context as _, Result, bail};
 use clap::{Parser, Subcommand};
-use evm_golf::runtime::{self, project};
+use evm_golf::runtime::{self, WindowResult, project};
 use std::{fs, path::PathBuf};
 
 /// Optimize deployed EVM contracts with Lean-checked rewrites and replay of
@@ -19,6 +19,13 @@ enum Action {
         /// project.json listing contracts and their transaction fixtures.
         project: PathBuf,
         /// Only these contract IDs (repeatable; default: all).
+        #[arg(long)]
+        contract: Vec<String>,
+    },
+    /// Report which arithmetic windows have no cheaper form within a stated bound.
+    /// The report is a search result, not a proof.
+    Floor {
+        project: PathBuf,
         #[arg(long)]
         contract: Vec<String>,
     },
@@ -107,6 +114,22 @@ fn main() -> Result<()> {
                 eprintln!("{}: {} unverified sites", entry.id, entry.sites.len());
             }
             println!("{}", serde_json::to_string_pretty(&proposals)?);
+        }
+        Action::Floor { project, contract } => {
+            let contracts = project::load(&project, &contract)?;
+            let floors = project::floor(&contracts)?;
+            for entry in &floors.contracts {
+                let count = |result| entry.windows.iter().filter(|w| w.result == result).count();
+                eprintln!(
+                    "{}: {} arithmetic windows; {} cheaper, {} cheaper but not provable, {} at the floor (search result, not a proof)",
+                    entry.id,
+                    entry.windows.len(),
+                    count(WindowResult::Cheaper),
+                    count(WindowResult::Unproven),
+                    count(WindowResult::Floor),
+                );
+            }
+            println!("{}", serde_json::to_string_pretty(&floors)?);
         }
         Action::Optimize {
             project,

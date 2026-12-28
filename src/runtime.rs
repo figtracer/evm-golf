@@ -33,8 +33,10 @@ pub mod region;
 pub mod scenario;
 mod search;
 pub mod whole;
+mod window_floor;
 mod window_proposal;
 pub use search::{SearchReport, SearchStage, SearchStopReason, search_scenarios};
+pub use window_floor::{FLOOR_CLAIM, SearchedWindow, WindowCandidate, WindowResult};
 
 use precompile::EcrecoverTrace;
 
@@ -143,6 +145,13 @@ pub struct Report {
 /// requires the existing batch proof and guarded account-scenario replay.
 pub fn discover_proposals(code: &[u8]) -> Result<RewriteProposalBatch> {
     proposal_search::discover(code)
+}
+
+/// Search every reachable arithmetic window within [`FLOOR_CLAIM`]. The result
+/// is unverified: neither a cheaper window nor a floor is a proof.
+pub fn search_windows(code: &[u8]) -> Result<Vec<SearchedWindow>> {
+    let analysis = layout::analyze(code, true)?;
+    Ok(window_floor::search_all(&analysis, &decode(code)))
 }
 
 /// Apply every built-in fixed-layout rewrite, prove the artifact and replay the

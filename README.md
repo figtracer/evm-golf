@@ -65,6 +65,7 @@ transactions to replay ([format](docs/cli.md#scenarios)). Then run one of:
 ```sh
 evm-golf optimize project.json --out runs/opt-1        # built-in search, verified
 evm-golf inspect project.json > proposals.json         # discovered, unverified patches
+evm-golf floor project.json > floors.json              # windows with no cheaper form in the search bound
 evm-golf verify project.json --proposals proposals.json --out runs/check-1
 ```
 

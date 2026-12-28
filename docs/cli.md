@@ -2,6 +2,7 @@
 
 ```text
 evm-golf inspect  PROJECT [--contract ID]...
+evm-golf floor    PROJECT [--contract ID]...
 evm-golf optimize PROJECT [--contract ID]... [--rounds N] --out DIR
 evm-golf verify   PROJECT --proposals FILE --out DIR
 ```
@@ -16,6 +17,15 @@ directory. A command exits with an error if any contract is rejected; its
 Prints a [proposals](#proposals) document with bounded, unverified patches found
 for each contract. It does not run Lean or transactions. An empty `sites` list
 means the search found nothing.
+
+## floor
+
+Searches every reachable arithmetic window exhaustively within the bound printed
+in `claim`. Each window is `cheaper` (the checker accepts the last candidate),
+`unproven` (cheaper candidates agree on the test inputs, but the checker rejects
+them for the reason in `rejected`) or `floor` (every cheaper sequence gives a
+different output or stack fault). A floor is a search result, not a proof. The
+report is not a proposals file, and its windows overlap.
 
 ## optimize
 

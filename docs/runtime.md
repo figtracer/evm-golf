@@ -39,6 +39,10 @@ Discovered proposals (`inspect`, and inside `optimize`):
   are replaced by any cheaper equivalent of up to four instructions.
 - One or two PUSHes inside such a window are treated as unknown values and every
   cheaper placement is tried.
+- Windows of two to six instructions with a PUSH and an arithmetic or bitwise
+  opcode are searched exhaustively for a cheaper equivalent of up to four
+  instructions. The `floor` command reports the result for each window
+  ([bound](cli.md#floor)).
 - Fixed patterns: redundant zero additions, repeated masks, swaps around pushed
   constants.
 
