@@ -1,5 +1,5 @@
 //! Project manifests: named contracts with their transaction fixtures, and the
-//! three user-facing workflows (inspect, optimize, verify) over them.
+//! four user-facing workflows (inspect, floor, optimize, verify) over them.
 
 use anyhow::{Context as _, Result, ensure};
 use revm::primitives::{hex, keccak256};
@@ -11,8 +11,9 @@ use std::{
 };
 
 use super::{
-    CaseResult, MAX_PROPOSAL_SITES, RewriteProposalBatch, RewriteProposalSite, discover_proposals,
-    input, optimize_scenarios_with_proposals, scenario::Scenario, search_scenarios,
+    CaseResult, FLOOR_CLAIM, MAX_PROPOSAL_SITES, RewriteProposalBatch, RewriteProposalSite,
+    SearchedWindow, discover_proposals, input, optimize_scenarios_with_proposals,
+    scenario::Scenario, search_scenarios, search_windows,
 };
 
 /// Every accepted result carries this scope statement.
@@ -57,6 +58,21 @@ pub struct ContractProposals {
     pub id: String,
     pub original_keccak256: String,
     pub sites: Vec<RewriteProposalSite>,
+}
+
+/// `floor` prints this document. It is a search report, not a proposals file.
+#[derive(Debug, Serialize)]
+pub struct Floors {
+    pub version: u32,
+    pub claim: &'static str,
+    pub contracts: Vec<ContractFloors>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ContractFloors {
+    pub id: String,
+    pub original_keccak256: String,
+    pub windows: Vec<SearchedWindow>,
 }
 
 #[derive(Debug, Serialize)]
@@ -276,6 +292,24 @@ pub fn inspect(contracts: &[Contract]) -> Result<Proposals> {
     }
     Ok(Proposals {
         version: 1,
+        contracts: out,
+    })
+}
+
+/// Search the arithmetic windows of every contract; nothing is verified.
+pub fn floor(contracts: &[Contract]) -> Result<Floors> {
+    let mut out = Vec::new();
+    for contract in contracts {
+        out.push(ContractFloors {
+            id: contract.id.clone(),
+            original_keccak256: keccak256(&contract.code).to_string(),
+            windows: search_windows(&contract.code)
+                .with_context(|| format!("contract {}", contract.id))?,
+        });
+    }
+    Ok(Floors {
+        version: 1,
+        claim: FLOOR_CLAIM,
         contracts: out,
     })
 }

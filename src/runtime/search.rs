@@ -3,8 +3,8 @@
 
 use super::{
     CaseResult, ReplayPolicy, Report, RewritePlan, RewriteProposalBatch, RewriteProposalSite,
-    RewriteSelection, discover_proposals, layout, optimize_scenarios_selected, scenario,
-    thread_sites,
+    RewriteSelection, layout, optimize_scenarios_selected, proposal_search, scenario, thread_sites,
+    window_floor::WindowSearch,
 };
 use anyhow::{Context as _, Result, ensure};
 use revm::primitives::{hex, keccak256};
@@ -112,6 +112,7 @@ fn search_with(
             (site.original_pc, site.before.clone(), site.after.clone())
         };
         let mut threads_failed = false;
+        let mut windows = WindowSearch::new();
         for round in 1..=rounds {
             let mut changed = false;
             for kind in ["builtins", "threads", "proposals"] {
@@ -133,7 +134,7 @@ fn search_with(
                     &mut excluded_builtins
                 };
                 let mut sites = if proposals {
-                    discover_proposals(&candidate)?.sites
+                    proposal_search::discover(&candidate, &mut windows)?.sites
                 } else if threads {
                     Vec::new()
                 } else {
@@ -264,7 +265,7 @@ fn search_with(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::{Rewrite, from_hex};
+    use crate::runtime::{Rewrite, discover_proposals, from_hex};
     use anyhow::bail;
 
     fn scenarios() -> Vec<scenario::Scenario> {

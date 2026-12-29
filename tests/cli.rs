@@ -80,6 +80,42 @@ fn inspect_prints_unverified_proposals_bound_to_each_runtime() {
 }
 
 #[test]
+fn floor_reports_search_results_and_says_they_are_not_proofs() {
+    let dir = tempdir().unwrap();
+    let path = project(dir.path(), manifest());
+    // A cheaper AND, a shift that the checker cannot prove, then a minimal ADD.
+    fs::write(
+        dir.path().join("fixtures/token.hex"),
+        "36363660ff9091165b63ffffffff1660e01b5b60010100",
+    )
+    .unwrap();
+    let output = run(&["floor".as_ref(), path.as_os_str()]);
+    ok(&output);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("search result, not a proof"));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        report["claim"]
+            .as_str()
+            .unwrap()
+            .contains("search result, not a proof")
+    );
+    let windows = report["contracts"][0]["windows"].as_array().unwrap();
+    let result = |before: &str| {
+        let window = windows.iter().find(|w| w["before"] == before).unwrap();
+        (
+            window["result"].as_str().unwrap(),
+            &window["candidates"][0]["rejected"],
+        )
+    };
+    assert_eq!(result("60ff909116"), ("cheaper", &Value::Null));
+    assert_eq!(
+        result("63ffffffff1660e01b"),
+        ("unproven", &json!("unsupported symbolic output equality"))
+    );
+    assert_eq!(result("600101"), ("floor", &Value::Null));
+}
+
+#[test]
 fn manifests_and_flags_are_validated() {
     let dir = tempdir().unwrap();
     let mut duplicate = manifest();

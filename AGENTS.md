@@ -12,6 +12,8 @@ replay with identical results and no more gas. Read docs/cli.md for the formats.
    discovered batches are split; individual rejected patches are skipped.
 2. `cargo run --release --locked -- inspect project.json > proposals.json` prints
    discovered patches. They are unverified suggestions.
+   `floor project.json` lists arithmetic windows with no cheaper form in a stated
+   bound, and cheaper windows that the checker cannot prove. Neither is a proof.
 3. Edit or write your own `proposals.json`: per contract, `original_keccak256`
    from inspect plus `sites` of `{original_pc, before, after}` hex byte windows.
    `before` and `after` have equal length; keep offsets fixed by widening PUSH

@@ -5,10 +5,11 @@ use std::sync::LazyLock;
 
 use super::{
     Instruction, MAX_PROPOSAL_SITES, Rewrite, RewriteProposalBatch, RewriteProposalSite, decode,
-    layout, push_value, window_proposal,
+    layout, push_value, window_floor::WindowSearch, window_proposal,
 };
 
-// A finite heuristic, not exhaustive optimization. These bounds cover the
+// Stack windows use a finite heuristic, not exhaustive optimization; see
+// window_floor for the exhaustive arithmetic search. These bounds cover the
 // observed compiler cleanup windows without changing proposal acceptance caps.
 // Sixteen choices through depth four define 69,905 raw sequences; invalid
 // prefixes are pruned before their descendants are visited.
@@ -238,7 +239,10 @@ fn literal_placements(
     best
 }
 
-pub(super) fn discover(original: &[u8]) -> Result<RewriteProposalBatch> {
+pub(super) fn discover(
+    original: &[u8],
+    windows: &mut WindowSearch,
+) -> Result<RewriteProposalBatch> {
     let analysis = layout::analyze(original, true)?;
     let instructions = decode(original);
     let [table, literal_tables @ ..] = &*REPLACEMENTS;
@@ -318,6 +322,24 @@ pub(super) fn discover(original: &[u8]) -> Result<RewriteProposalBatch> {
             }
             break;
         }
+    }
+    // Only a sequence that the shared checker accepts is a candidate.
+    for window in windows.search_all(&analysis, &instructions) {
+        let Some(found) = window.candidates.last() else {
+            continue;
+        };
+        if found.rejected.is_some() {
+            continue;
+        }
+        let before = hex::decode(&window.before)?;
+        candidates.push(Candidate {
+            start: window.original_pc,
+            end: window.original_pc + before.len(),
+            before,
+            after: hex::decode(&found.after)?,
+            required: window.required,
+            saving: found.gas_saved,
+        });
     }
     candidates.sort_by(|a, b| {
         b.saving
@@ -487,6 +509,10 @@ mod tests {
     use super::*;
     use crate::runtime::from_hex;
 
+    fn discover(original: &[u8]) -> Result<RewriteProposalBatch> {
+        super::discover(original, &mut WindowSearch::new())
+    }
+
     #[test]
     fn discovers_literal_windows_with_shared_certificate_guards() {
         for (before, after) in [
@@ -496,7 +522,7 @@ mod tests {
             ("905f9190", "61000091"),
             ("610f9a9093929190", "9291906300000f9a"),
             ("5f9093929190", "929190610000"),
-            ("60ff1660ff16", "60ff1660ff50"),
+            ("60ff1660ff16", "63000000ff16"),
             ("5f819050919050", "61000081505090"),
             ("6005819050919050", "6200000581505090"),
             ("5f8291508390", "819050826000"),
