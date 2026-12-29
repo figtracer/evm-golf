@@ -144,14 +144,14 @@ pub struct Report {
 /// Empty sites means this heuristic found no eligible candidate. Acceptance still
 /// requires the existing batch proof and guarded account-scenario replay.
 pub fn discover_proposals(code: &[u8]) -> Result<RewriteProposalBatch> {
-    proposal_search::discover(code)
+    proposal_search::discover(code, &mut window_floor::WindowSearch::new())
 }
 
 /// Search every reachable arithmetic window within [`FLOOR_CLAIM`]. The result
 /// is unverified: neither a cheaper window nor a floor is a proof.
 pub fn search_windows(code: &[u8]) -> Result<Vec<SearchedWindow>> {
     let analysis = layout::analyze(code, true)?;
-    Ok(window_floor::search_all(&analysis, &decode(code)))
+    Ok(window_floor::WindowSearch::new().search_all(&analysis, &decode(code)))
 }
 
 /// Apply every built-in fixed-layout rewrite, prove the artifact and replay the

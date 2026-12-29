@@ -121,12 +121,13 @@ fn main() -> Result<()> {
             for entry in &floors.contracts {
                 let count = |result| entry.windows.iter().filter(|w| w.result == result).count();
                 eprintln!(
-                    "{}: {} arithmetic windows; {} cheaper, {} cheaper but not provable, {} at the floor (search result, not a proof)",
+                    "{}: {} arithmetic windows; {} cheaper, {} cheaper but not provable, {} at the floor, {} skipped (search result, not a proof)",
                     entry.id,
                     entry.windows.len(),
                     count(WindowResult::Cheaper),
                     count(WindowResult::Unproven),
                     count(WindowResult::Floor),
+                    count(WindowResult::Skipped),
                 );
             }
             println!("{}", serde_json::to_string_pretty(&floors)?);

@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 
 use super::{
     Instruction, MAX_PROPOSAL_SITES, Rewrite, RewriteProposalBatch, RewriteProposalSite, decode,
-    layout, push_value, window_floor, window_proposal,
+    layout, push_value, window_floor::WindowSearch, window_proposal,
 };
 
 // Stack windows use a finite heuristic, not exhaustive optimization; see
@@ -239,7 +239,10 @@ fn literal_placements(
     best
 }
 
-pub(super) fn discover(original: &[u8]) -> Result<RewriteProposalBatch> {
+pub(super) fn discover(
+    original: &[u8],
+    windows: &mut WindowSearch,
+) -> Result<RewriteProposalBatch> {
     let analysis = layout::analyze(original, true)?;
     let instructions = decode(original);
     let [table, literal_tables @ ..] = &*REPLACEMENTS;
@@ -321,7 +324,7 @@ pub(super) fn discover(original: &[u8]) -> Result<RewriteProposalBatch> {
         }
     }
     // Only a sequence that the shared checker accepts is a candidate.
-    for window in window_floor::search_all(&analysis, &instructions) {
+    for window in windows.search_all(&analysis, &instructions) {
         let Some(found) = window.candidates.last() else {
             continue;
         };
@@ -505,6 +508,10 @@ fn literal_candidate(
 mod tests {
     use super::*;
     use crate::runtime::from_hex;
+
+    fn discover(original: &[u8]) -> Result<RewriteProposalBatch> {
+        super::discover(original, &mut WindowSearch::new())
+    }
 
     #[test]
     fn discovers_literal_windows_with_shared_certificate_guards() {

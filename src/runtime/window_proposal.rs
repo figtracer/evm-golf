@@ -14,8 +14,8 @@ mod regression;
 // Bound generated source independently of the existing admitted rule families.
 const MAX_BYTES: usize = 64;
 const MAX_OPS: usize = 16;
-const MAX_REQUIRED: usize = 8;
-const MAX_PEAK: usize = 2;
+pub(super) const MAX_REQUIRED: usize = 8;
+pub(super) const MAX_PEAK: usize = 2;
 const STACK_LIMIT: usize = 1024;
 const ALGEBRA: &str = "BitVec.and_assoc, BitVec.and_comm, GolfGenerated.and_left_comm, BitVec.and_self, BitVec.zero_add, BitVec.add_zero, BitVec.or_zero, BitVec.zero_or, BitVec.or_self, BitVec.xor_zero, BitVec.zero_xor, BitVec.xor_self, BitVec.not_not, BitVec.mul_zero, BitVec.zero_mul, BitVec.mul_one, BitVec.one_mul";
 

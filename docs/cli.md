@@ -20,12 +20,18 @@ means the search found nothing.
 
 ## floor
 
-Searches every reachable arithmetic window exhaustively within the bound printed
-in `claim`. Each window is `cheaper` (the checker accepts the last candidate),
-`unproven` (cheaper candidates agree on the test inputs, but the checker rejects
-them for the reason in `rejected`) or `floor` (every cheaper sequence gives a
-different output or stack fault). A floor is a search result, not a proof. The
-report is not a proposals file, and its windows overlap.
+Searches the reachable arithmetic windows for cheaper sequences within a bound.
+The report states the bound once, in `claim`. Each window has one `result`:
+
+- `cheaper`: the checker accepts the last candidate.
+- `unproven`: cheaper candidates agree on the test inputs, but the checker rejects
+  them for the reason in `rejected`. `omitted` counts those that are
+  not listed.
+- `floor`: every cheaper sequence within the bound gives a different output or
+  stack fault. This is a search result, not a proof.
+- `skipped`: a work limit stopped the search. The window has no floor.
+
+The report is not a proposals file, and its windows overlap.
 
 ## optimize
 

@@ -7,18 +7,30 @@
 use revm::primitives::{HashMap, U256, hex};
 use serde::Serialize;
 
-use super::{Instruction, decode, layout::LayoutAnalysis, push_value, window_proposal};
+use super::{
+    Instruction, decode,
+    layout::LayoutAnalysis,
+    push_value,
+    window_proposal::{self, MAX_PEAK, MAX_REQUIRED},
+};
 
 /// Printed with every report, so that a floor is never read as a proof.
-pub const FLOOR_CLAIM: &str = "floor: no cheaper window in grammar G, bound B, has the same outputs and stack faults; search result, not a proof. G: PUSH, DUP, SWAP, POP, ADD, MUL, SUB, SHL, AND, OR, XOR, NOT; PUSH constants are 0, 1, all ones, the literals of the window, constants it computes, and one opcode applied to its literals. B: windows of 2 to 6 instructions with a PUSH and an arithmetic or bitwise opcode, at most 8 input words and 2 extra stack slots; replacements of up to 4 instructions and equal byte length.";
+pub const FLOOR_CLAIM: &str = "floor: no cheaper window in grammar G, bound B, has the same outputs and stack faults; search result, not a proof. G: PUSH, DUP, SWAP, POP, ADD, MUL, SUB, SHL, AND, OR, XOR, NOT; PUSH constants are 0, 1, all ones, the literals of the window, constants it computes, NOT of a literal, and one binary opcode applied to two different PUSHes of the window. B: windows of 2 to 6 instructions with a PUSH and an arithmetic or bitwise opcode, at most 8 input words and 2 extra stack slots; replacements of up to 4 instructions and equal byte length. A skipped window was not searched completely and has no floor. Only the 64 cheapest candidates of a window reach the checker; at most 8 rejected ones are listed, and omitted counts the others.";
 
 const MIN_SOURCE_OPS: usize = 2;
 const MAX_SOURCE_OPS: usize = 6;
 // A fifth instruction costs about ten times more search time.
 const MAX_REPLACEMENT_OPS: usize = 4;
-// Stack bounds of the proposal checker.
-const MAX_REQUIRED: usize = 8;
-const MAX_PEAK: usize = 2;
+// Work counts visited sequences, evaluated samples and checks, so the limits do
+// not depend on the machine. On 32 compiled contracts the largest window needed
+// 1.9 million and the largest contract 63 million.
+const MAX_WINDOW_WORK: usize = 1 << 22;
+const MAX_RUN_WORK: usize = 1 << 28;
+// FLOOR_CLAIM states both values. An accepted candidate is always listed.
+const MAX_CHECKED: usize = 64;
+const MAX_LISTED: usize = 8;
+// A check compares the stack faults at all 1,025 heights.
+const CHECK_WORK: usize = 1025;
 // Rare inputs matter: a masked shift differs only for a small shift amount.
 const SAMPLES: usize = 512;
 
@@ -31,6 +43,8 @@ pub enum WindowResult {
     Unproven,
     /// Every cheaper sequence has a refuting input or another stack profile.
     Floor,
+    /// A work limit stopped the search, so nothing is known about the window.
+    Skipped,
 }
 
 /// A cheaper sequence that agrees on every sample.
@@ -50,9 +64,15 @@ pub struct SearchedWindow {
     pub before: String,
     pub gas: u64,
     pub result: WindowResult,
-    /// By decreasing saving, up to and including the first accepted sequence.
+    /// By decreasing saving; an accepted sequence is always the last one.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub candidates: Vec<WindowCandidate>,
+    /// Rejected or unchecked candidates that are not listed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub omitted: Option<usize>,
+    /// The limit that stopped the search.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<String>,
     #[serde(skip)]
     pub(super) required: usize,
 }
@@ -193,7 +213,7 @@ fn samples(required: usize) -> Vec<Words> {
 }
 
 /// 0, 1, all ones, the literals of the window, the constants that it computes,
-/// and one opcode applied to its literals.
+/// NOT of a literal, and one binary opcode applied to two different PUSHes.
 fn constants(window: &[Instruction], inputs: &[Words]) -> Vec<U256> {
     let literals: Vec<_> = window
         .iter()
@@ -239,10 +259,16 @@ struct Search<'a> {
     outputs: Vec<Words>,
     /// Matching sequences with their gas after padding.
     found: Vec<(u64, Vec<u8>)>,
+    work: usize,
+    limit: usize,
 }
 
 impl Search<'_> {
     fn visit(&mut self, profile: Profile, stack: &Words, ops: &mut Vec<Op>) {
+        if self.stopped() {
+            return;
+        }
+        self.work += 1;
         let left = MAX_REPLACEMENT_OPS - ops.len();
         // Counted from the bottom, one opcode changes at most two words.
         let output = self.outputs[0].as_slice();
@@ -280,6 +306,10 @@ impl Search<'_> {
             self.visit(next, &stack, ops);
             ops.pop();
         }
+    }
+
+    fn stopped(&self) -> bool {
+        self.work >= self.limit
     }
 
     /// Encode at the exact byte length. Nonzero literals absorb the padding
@@ -320,13 +350,15 @@ impl Search<'_> {
         Some((gas, after))
     }
 
-    fn agrees(&self, after: &[u8]) -> bool {
+    fn agrees(&mut self, after: &[u8]) -> bool {
         let after = decode(after);
-        self.inputs
-            .iter()
-            .zip(&self.outputs)
-            .skip(1)
-            .all(|(input, output)| run(&after, input).as_slice() == output.as_slice())
+        for (input, output) in self.inputs.iter().zip(&self.outputs).skip(1) {
+            self.work += 1;
+            if run(&after, input).as_slice() != output.as_slice() {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -338,8 +370,9 @@ fn run(ops: &[Instruction], input: &Words) -> Words {
     stack
 }
 
-/// Search one window; `None` if it is outside the stated bound.
-fn search(before: &[u8]) -> Option<SearchedWindow> {
+/// Search one window and return the work spent; `None` if the window is outside
+/// the stated bound.
+fn search(before: &[u8], run_work: usize) -> Option<(SearchedWindow, usize)> {
     let window = decode(before);
     let mut target = Profile::default();
     let mut arithmetic = false;
@@ -354,6 +387,26 @@ fn search(before: &[u8]) -> Option<SearchedWindow> {
     }
     if !arithmetic || !literal {
         return None;
+    }
+    let mut searched = SearchedWindow {
+        original_pc: 0,
+        before: hex::encode(before),
+        gas: target.gas,
+        result: WindowResult::Skipped,
+        candidates: Vec::new(),
+        omitted: None,
+        skipped: None,
+        required: target.required,
+    };
+    let (limit, scope) = if run_work < MAX_WINDOW_WORK {
+        (run_work, "run")
+    } else {
+        (MAX_WINDOW_WORK, "window")
+    };
+    let skipped = Some(format!("{scope} work limit reached"));
+    if limit == 0 {
+        searched.skipped = skipped;
+        return Some((searched, 0));
     }
     let inputs = samples(target.required);
     let constants = constants(&window, &inputs);
@@ -375,69 +428,100 @@ fn search(before: &[u8]) -> Option<SearchedWindow> {
         inputs: &inputs,
         outputs: inputs.iter().map(|input| run(&window, input)).collect(),
         found: Vec::new(),
+        work: 0,
+        limit,
     };
     search.visit(Profile::default(), &inputs[0], &mut Vec::new());
+    let work = search.work;
+    if search.stopped() {
+        searched.skipped = skipped;
+        return Some((searched, work));
+    }
     search.found.sort_unstable();
-    let mut candidates = Vec::new();
-    let mut result = WindowResult::Floor;
-    for (gas, after) in search.found {
+    searched.result = WindowResult::Floor;
+    let count = search.found.len();
+    let mut checked = 0;
+    for (gas, after) in search.found.into_iter().take(MAX_CHECKED) {
+        checked += 1;
         let rejected = window_proposal::check(before, &after)
             .err()
             .map(|error| format!("{error:#}"));
-        result = if rejected.is_none() {
+        let accepted = rejected.is_none();
+        if accepted || searched.candidates.len() < MAX_LISTED {
+            searched.candidates.push(WindowCandidate {
+                after: hex::encode(after),
+                gas_saved: target.gas - gas,
+                rejected,
+            });
+        }
+        searched.result = if accepted {
             WindowResult::Cheaper
         } else {
             WindowResult::Unproven
         };
-        candidates.push(WindowCandidate {
-            after: hex::encode(after),
-            gas_saved: target.gas - gas,
-            rejected,
-        });
-        if result == WindowResult::Cheaper {
+        if accepted {
             break;
         }
     }
-    Some(SearchedWindow {
-        original_pc: 0,
-        before: hex::encode(before),
-        gas: target.gas,
-        result,
-        candidates,
-        required: target.required,
-    })
+    let passed = if searched.result == WindowResult::Cheaper {
+        checked
+    } else {
+        count
+    };
+    searched.omitted = Some(passed - searched.candidates.len()).filter(|&omitted| omitted > 0);
+    let work = work + checked * CHECK_WORK;
+    Some((searched, work))
 }
 
-/// Search every reachable window, by offset and then by length.
-pub(super) fn search_all(
-    analysis: &LayoutAnalysis,
-    instructions: &[Instruction],
-) -> Vec<SearchedWindow> {
-    let mut searched = HashMap::<Vec<u8>, Option<SearchedWindow>>::default();
-    let mut windows = Vec::new();
-    for (index, first) in instructions.iter().enumerate() {
-        if !analysis.reachable.contains(&first.pc) {
-            continue;
-        }
-        let mut before = Vec::new();
-        for (count, instruction) in (1..=MAX_SOURCE_OPS).zip(&instructions[index..]) {
-            if effect(instruction.bytes[0]).is_none() {
-                break;
-            }
-            before.extend_from_slice(&instruction.bytes);
-            if count < MIN_SOURCE_OPS {
-                continue;
-            }
-            let window = searched
-                .entry(before.clone())
-                .or_insert_with(|| search(&before));
-            windows.extend(window.clone().map(|window| SearchedWindow {
-                original_pc: first.pc,
-                ..window
-            }));
+/// Results and remaining work of one run. The rounds of a run share it, because
+/// equal window bytes have equal results.
+pub(super) struct WindowSearch {
+    results: HashMap<Vec<u8>, Option<SearchedWindow>>,
+    work: usize,
+}
+
+impl WindowSearch {
+    pub(super) fn new() -> Self {
+        Self {
+            results: HashMap::default(),
+            work: MAX_RUN_WORK,
         }
     }
-    windows
+
+    /// Search every reachable window, by offset and then by length.
+    pub(super) fn search_all(
+        &mut self,
+        analysis: &LayoutAnalysis,
+        instructions: &[Instruction],
+    ) -> Vec<SearchedWindow> {
+        let mut windows = Vec::new();
+        for (index, first) in instructions.iter().enumerate() {
+            if !analysis.reachable.contains(&first.pc) {
+                continue;
+            }
+            let mut before = Vec::new();
+            for (count, instruction) in (1..=MAX_SOURCE_OPS).zip(&instructions[index..]) {
+                if effect(instruction.bytes[0]).is_none() {
+                    break;
+                }
+                before.extend_from_slice(&instruction.bytes);
+                if count < MIN_SOURCE_OPS {
+                    continue;
+                }
+                let work = &mut self.work;
+                let window = self.results.entry(before.clone()).or_insert_with(|| {
+                    let (window, used) = search(&before, *work)?;
+                    *work = work.saturating_sub(used);
+                    Some(window)
+                });
+                windows.extend(window.clone().map(|window| SearchedWindow {
+                    original_pc: first.pc,
+                    ..window
+                }));
+            }
+        }
+        windows
+    }
 }
 
 #[cfg(test)]
@@ -446,7 +530,7 @@ mod tests {
     use crate::runtime::{from_hex, layout};
 
     fn window(before: &str) -> SearchedWindow {
-        search(&from_hex(before).unwrap()).unwrap()
+        search(&from_hex(before).unwrap(), MAX_RUN_WORK).unwrap().0
     }
 
     #[test]
@@ -527,10 +611,63 @@ mod tests {
     }
 
     #[test]
+    fn stopped_searches_are_skipped_and_never_a_floor() {
+        let before = from_hex("600101").unwrap();
+        let (complete, work) = search(&before, MAX_RUN_WORK).unwrap();
+        assert_eq!(complete.result, WindowResult::Floor);
+        for limit in [0, 1, work] {
+            let (window, used) = search(&before, limit).unwrap();
+            assert_eq!(window.result, WindowResult::Skipped);
+            assert_eq!(window.skipped.as_deref(), Some("run work limit reached"));
+            assert!(window.candidates.is_empty());
+            assert!(used <= limit);
+        }
+        assert_eq!(
+            search(&before, work + 1).unwrap().0.result,
+            WindowResult::Floor
+        );
+    }
+
+    #[test]
+    fn rounds_reuse_results_and_share_the_work_limit() {
+        let code = from_hex("3660010100").unwrap();
+        let analysis = layout::analyze(&code, true).unwrap();
+        let mut windows = WindowSearch::new();
+        let first = windows.search_all(&analysis, &decode(&code));
+        assert!(windows.work < MAX_RUN_WORK);
+        // A cached result needs no work.
+        windows.work = 0;
+        let second = windows.search_all(&analysis, &decode(&code));
+        assert_eq!(
+            serde_json::to_string(&first).unwrap(),
+            serde_json::to_string(&second).unwrap()
+        );
+        let code = from_hex("3660020100").unwrap();
+        let analysis = layout::analyze(&code, true).unwrap();
+        let exhausted = windows.search_all(&analysis, &decode(&code));
+        assert!(!exhausted.is_empty());
+        assert!(exhausted.iter().all(|w| w.result == WindowResult::Skipped));
+    }
+
+    #[test]
+    fn long_candidate_lists_are_cut_and_counted() {
+        // MUL by a shifted one has many equal forms that the checker rejects.
+        let window = window("600160781b02");
+        assert_eq!(window.result, WindowResult::Unproven);
+        assert_eq!(window.candidates.len(), MAX_LISTED);
+        assert!(window.omitted.is_some());
+        assert!(FLOOR_CLAIM.contains(&format!("the {MAX_CHECKED} cheapest")));
+        assert!(FLOOR_CLAIM.contains(&format!("at most {MAX_LISTED} rejected")));
+    }
+
+    #[test]
     fn windows_outside_the_bound_are_not_searched() {
         // No PUSH, no arithmetic, three extra slots, truncated PUSH.
         for before in ["8101", "600190", "60016002600301", "0160"] {
-            assert!(search(&from_hex(before).unwrap()).is_none(), "{before}");
+            assert!(
+                search(&from_hex(before).unwrap(), MAX_RUN_WORK).is_none(),
+                "{before}"
+            );
         }
     }
 
@@ -538,7 +675,7 @@ mod tests {
     fn searches_reachable_windows_in_a_fixed_order() {
         let code = from_hex("36363660ff90911660010100600101").unwrap();
         let analysis = layout::analyze(&code, true).unwrap();
-        let windows = search_all(&analysis, &decode(&code));
+        let windows = WindowSearch::new().search_all(&analysis, &decode(&code));
         let order: Vec<_> = windows
             .iter()
             .map(|window| (window.original_pc, window.before.len()))
@@ -549,7 +686,8 @@ mod tests {
         assert!(windows.iter().any(|w| w.result == WindowResult::Floor));
         assert_eq!(
             serde_json::to_string(&windows).unwrap(),
-            serde_json::to_string(&search_all(&analysis, &decode(&code))).unwrap()
+            serde_json::to_string(&WindowSearch::new().search_all(&analysis, &decode(&code)))
+                .unwrap()
         );
     }
 }
