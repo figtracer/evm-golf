@@ -726,3 +726,114 @@ fn kernel_checks_multiplication_proposals_and_rejects_wrong_semantics() {
         }
     }
 }
+
+fn low_mask(width: usize) -> U256 {
+    (U256::ONE << width) - U256::ONE
+}
+
+/// AND with `mask`, then SHL by `shift`; the literals keep the byte length.
+fn masked_shift(mask: U256, shift: usize) -> (Vec<u8>, Vec<u8>) {
+    let width = mask.byte_len();
+    let literal = &mask.to_be_bytes::<32>()[32 - width..];
+    let before = [
+        &[0x5f + width as u8],
+        literal,
+        &[0x16, 0x60, shift as u8, 0x1b],
+    ]
+    .concat();
+    let mut after = vec![0; before.len()];
+    let padding = after.len() - 2;
+    after[0] = 0x5f + padding as u8;
+    after[padding] = shift as u8;
+    after[padding + 1] = 0x1b;
+    (before, after)
+}
+
+fn masked_shift_pairs() -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut pairs: Vec<_> = [8, 32, 96, 128, 160, 224]
+        .map(|width| masked_shift(low_mask(width), 256 - width))
+        .to_vec();
+    // The mask as the second operand, another mask, and a masked AND of two inputs.
+    for (before, after) in [
+        ("63ffffffff901660e01b", "6700000000000000e01b"),
+        ("60f01663ffffffff1660e01b", "66000000000000f01660e01b"),
+        ("1663ffffffff1660e01b", "1666000000000000e01b"),
+    ] {
+        pairs.push((from_hex(before).unwrap(), from_hex(after).unwrap()));
+    }
+    pairs
+}
+
+#[test]
+fn masked_shift_proposals_need_the_exact_mask_and_shift() {
+    for (before, after) in masked_shift_pairs() {
+        certificate(&before, &after).unwrap();
+    }
+    for (mask, shift) in [
+        // One bit too narrow, a hole in the mask, and a shift that is one less.
+        (low_mask(159), 96),
+        (low_mask(160) - U256::from(2), 96),
+        (low_mask(160), 95),
+    ] {
+        let (before, after) = masked_shift(mask, shift);
+        // The identity is false: these inputs differ.
+        assert!([0, 1, 159, 160].iter().any(|&bit| {
+            let word = U256::ONE << bit;
+            (word & mask) << shift != word << shift
+        }));
+        let error = certificate(&before, &after).err().unwrap();
+        assert_eq!(error.to_string(), "unsupported symbolic output equality");
+    }
+}
+
+#[test]
+#[ignore = "requires Lean 4.34.0"]
+fn kernel_checks_masked_shifts_and_rejects_a_wrong_mask_or_shift() {
+    let directory = tempdir().unwrap();
+    for (index, (before, after)) in masked_shift_pairs().into_iter().enumerate() {
+        let proof = certificate(&before, &after).unwrap();
+        let path = directory.path().join(format!("MaskedShift{index}.lean"));
+        fs::write(&path, &proof.source).unwrap();
+        let checked = proof::verify_named(&path, &proof.names);
+        assert!(
+            checked.is_ok(),
+            "{checked:?}\n{}",
+            fs::read_to_string(path.with_extension("log")).unwrap_or_default()
+        );
+    }
+    // Change one literal in the bytes and in every term, so only the identity is
+    // false: Lean must reject it without the check in Rust.
+    let (before, after) = masked_shift(low_mask(32), 224);
+    let proof = certificate(&before, &after).unwrap();
+    let edits: [(&str, &[(&str, &str)]); 2] = [
+        (
+            "NarrowMask",
+            &[
+                ("255, 255, 255, 255", "127, 255, 255, 255"),
+                ("256 4294967295)", "256 2147483647)"),
+            ],
+        ),
+        (
+            "ShortShift",
+            &[
+                ("224]", "223]"),
+                ("224, 27]", "223, 27]"),
+                ("256 224)", "256 223)"),
+            ],
+        ),
+    ];
+    for (name, changes) in edits {
+        let mut source = proof.source.clone();
+        for &(from, to) in changes {
+            assert!(source.contains(from));
+            source = source.replace(from, to);
+        }
+        let path = directory.path().join(format!("{name}.lean"));
+        fs::write(&path, source).unwrap();
+        assert!(proof::verify_named(&path, &proof.names).is_err());
+        let log = fs::read_to_string(path.with_extension("log")).unwrap();
+        assert!(log.contains("proved that the proposition"), "{log}");
+        // The changed bytes and terms agree, so nothing else fails to typecheck.
+        assert!(!log.contains("mismatch"), "{log}");
+    }
+}

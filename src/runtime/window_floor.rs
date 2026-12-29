@@ -541,6 +541,7 @@ mod tests {
             ("60e01b6000", "6100e01b5f", 1),
             ("865f01", "865f50", 1),
             ("5f198290", "81600019", 2),
+            ("63ffffffff1660e01b", "66000000000000e01b", 6),
         ] {
             let window = window(before);
             assert_eq!(window.result, WindowResult::Cheaper, "{before}");
@@ -554,13 +555,15 @@ mod tests {
     #[ignore = "requires Lean 4.34.0"]
     fn lean_proves_the_found_windows() {
         let directory = tempfile::tempdir().unwrap();
-        // Commuted AND, folded constants, neutral addition and reused words.
+        // Commuted AND, folded constants, neutral addition, reused words and
+        // a mask that the shift makes redundant.
         for before in [
             "60ff909116",
             "6020015f50",
             "806001019050",
             "865f01",
             "5f198290",
+            "63ffffffff1660e01b",
         ] {
             let window = window(before);
             assert_eq!(window.result, WindowResult::Cheaper, "{before}");
@@ -584,10 +587,10 @@ mod tests {
     #[test]
     fn candidates_that_the_checker_cannot_prove_are_not_a_floor() {
         for (before, after, reason) in [
-            // A shift by 224 drops the masked bits.
+            // The shift drops the mask bits, but the mask is wider than needed.
             (
-                "63ffffffff1660e01b",
-                "66000000000000e01b",
+                "64ffffffffff1660e01b",
+                "6700000000000000e01b",
                 "unsupported symbolic output equality",
             ),
             // ADD operands in the other order.

@@ -18,6 +18,11 @@ metadata is accepted. One certificate covers the whole runtime and proves:
   Underflow and overflow happen at the same incoming stack heights (0 to 1,024),
   and substitution holds under any completely decoded prefix and suffix
   ([lean/Composition.lean](../lean/Composition.lean)).
+  Pure windows prove equal outputs from closed constants, neutral and repeated
+  operands, reordered AND terms, and redundant masks before a shift:
+  `(x & (2^k - 1)) << (256 - k)` equals `x << (256 - k)`. Lean proves that lemma
+  for every `x` and `k`, and checks the literals of each window. Any other mask or
+  shift is rejected.
 
 - **Jump threading.** In a control-flow model of PUSH, JUMPDEST, JUMP and JUMPI
   over the full images ([lean/Threading.lean](../lean/Threading.lean)), the
