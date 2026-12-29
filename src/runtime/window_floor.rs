@@ -542,6 +542,7 @@ mod tests {
             ("865f01", "865f50", 1),
             ("5f198290", "81600019", 2),
             ("63ffffffff1660e01b", "66000000000000e01b", 6),
+            ("6001909201", "9161000101", 3),
         ] {
             let window = window(before);
             assert_eq!(window.result, WindowResult::Cheaper, "{before}");
@@ -556,7 +557,7 @@ mod tests {
     fn lean_proves_the_found_windows() {
         let directory = tempfile::tempdir().unwrap();
         // Commuted AND, folded constants, neutral addition, reused words and
-        // a mask that the shift makes redundant.
+        // a mask that the shift makes redundant, and commuted ADD and OR.
         for before in [
             "60ff909116",
             "6020015f50",
@@ -564,6 +565,8 @@ mod tests {
             "865f01",
             "5f198290",
             "63ffffffff1660e01b",
+            "6001909201",
+            "6001909217",
         ] {
             let window = window(before);
             assert_eq!(window.result, WindowResult::Cheaper, "{before}");
@@ -593,16 +596,10 @@ mod tests {
                 "6700000000000000e01b",
                 "unsupported symbolic output equality",
             ),
-            // ADD operands in the other order.
-            (
-                "6001909201",
-                "9161000101",
-                "unsupported symbolic output equality",
-            ),
             // Equal words, but the stack faults differ when an input is missing.
             (
-                "602081019050",
-                "6100205f5001",
+                "602081189050",
+                "6100205f5018",
                 "proposal changes stack fault at height 0",
             ),
         ] {

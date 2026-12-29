@@ -134,7 +134,7 @@ impl Word {
                     a
                 } else {
                     let node = Self::Add(Box::new(a), Box::new(b));
-                    node.folded().map(Self::Constant).unwrap_or(node)
+                    node.folded().map(Self::Constant).unwrap_or(node.ordered())
                 }
             }
             Self::Mul(top, next) => {
@@ -183,7 +183,7 @@ impl Word {
                     } else {
                         Self::Xor(Box::new(a), Box::new(b))
                     };
-                    node.folded().map(Self::Constant).unwrap_or(node)
+                    node.folded().map(Self::Constant).unwrap_or(node.ordered())
                 }
             }
             Self::Not(word) => {
@@ -202,6 +202,27 @@ impl Word {
                 Self::and_all(terms).unwrap()
             }
         }
+    }
+
+    /// Put the operands of ADD and OR in the order of `Word`.
+    fn ordered(self) -> Self {
+        match self {
+            Self::Add(a, b) if b < a => Self::Add(b, a),
+            Self::Or(a, b) if b < a => Self::Or(b, a),
+            _ => self,
+        }
+    }
+
+    /// Lean proof that swaps the operands, if `normalize` only orders them.
+    fn commutation(&self) -> Option<String> {
+        let (lemma, a, b) = match self {
+            Self::Add(a, b) => ("BitVec.add_comm", a, b),
+            Self::Or(a, b) => ("BitVec.or_comm", a, b),
+            _ => return None,
+        };
+        let ordered = self.clone().ordered();
+        (ordered != *self && self.normalize() == ordered)
+            .then(|| format!("({lemma} {} {})", a.lean(), b.lean()))
     }
 
     fn and_terms(&self, terms: &mut BTreeSet<Self>) {
@@ -691,15 +712,19 @@ fn step_proof(step: &Step, tail: &str, folds: &str) -> String {
     if step.raw == step.normalized {
         "rfl".into()
     } else {
-        // Rewrite the exact shift before the other lemmas reorder its operands.
-        let masked: String = step
+        // Rewrite these exact words before the other lemmas change their operands.
+        // An equation without variables cannot loop, unlike a commutativity lemma.
+        let exact: String = step
             .raw
             .iter()
-            .filter_map(Word::masked_shift)
-            .map(|masked| format!("↓{}, ", masked.proof()))
+            .filter_map(|word| {
+                word.commutation()
+                    .or_else(|| Some(word.masked_shift()?.proof()))
+            })
+            .map(|proof| format!("↓{proof}, "))
             .collect();
         format!(
-            "change some {} = some {}; simp only [{masked}{ALGEBRA}{folds}]",
+            "change some {} = some {}; simp only [{exact}{ALGEBRA}{folds}]",
             stack(&step.raw, tail),
             stack(&step.normalized, tail)
         )

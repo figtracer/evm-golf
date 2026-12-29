@@ -837,3 +837,17 @@ fn kernel_checks_masked_shifts_and_rejects_a_wrong_mask_or_shift() {
         assert!(!log.contains("mismatch"), "{log}");
     }
 }
+
+#[test]
+fn add_and_or_operands_commute_but_sub_operands_do_not() {
+    for (before, after) in [("60019001", "61000101"), ("60019017", "61000117")] {
+        certificate(&from_hex(before).unwrap(), &from_hex(after).unwrap()).unwrap();
+    }
+    let error = certificate(
+        &from_hex("6001909003").unwrap(),
+        &from_hex("6100019003").unwrap(),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.to_string(), "unsupported symbolic output equality");
+}
