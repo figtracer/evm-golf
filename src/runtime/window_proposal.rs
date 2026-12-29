@@ -51,6 +51,16 @@ struct Profile {
     gas: u64,
 }
 
+/// `value << shift`, where `value` is `mask & rest` and the shift drops every
+/// bit that the mask clears.
+struct MaskedShift {
+    value: Word,
+    mask: Word,
+    rest: Word,
+    shift: Word,
+    width: usize,
+}
+
 struct Step {
     raw: Vec<Word>,
     normalized: Vec<Word>,
@@ -113,17 +123,6 @@ impl Word {
     }
 
     fn normalize(&self) -> Self {
-        fn collect(word: &Word, terms: &mut BTreeSet<Word>) {
-            match word {
-                Word::And(left, right) => {
-                    collect(left, terms);
-                    collect(right, terms);
-                }
-                _ => {
-                    terms.insert(word.clone());
-                }
-            }
-        }
         match self {
             Self::Constant(_) | Self::Input(_) => self.clone(),
             Self::Add(top, next) => {
@@ -135,7 +134,7 @@ impl Word {
                     a
                 } else {
                     let node = Self::Add(Box::new(a), Box::new(b));
-                    node.folded().map(Self::Constant).unwrap_or(node)
+                    node.folded().map(Self::Constant).unwrap_or(node.ordered())
                 }
             }
             Self::Mul(top, next) => {
@@ -160,6 +159,9 @@ impl Word {
                 } else {
                     Self::Shl(a, b)
                 };
+                if let Some(masked) = node.masked_shift() {
+                    return masked.without_mask();
+                }
                 node.folded().map(Self::Constant).unwrap_or(node)
             }
             Self::Or(left, right) | Self::Xor(left, right) => {
@@ -181,7 +183,7 @@ impl Word {
                     } else {
                         Self::Xor(Box::new(a), Box::new(b))
                     };
-                    node.folded().map(Self::Constant).unwrap_or(node)
+                    node.folded().map(Self::Constant).unwrap_or(node.ordered())
                 }
             }
             Self::Not(word) => {
@@ -195,14 +197,96 @@ impl Word {
             }
             Self::And(left, right) => {
                 let mut terms = BTreeSet::new();
-                collect(&left.normalize(), &mut terms);
-                collect(&right.normalize(), &mut terms);
-                terms
-                    .into_iter()
-                    .reduce(|a, b| Self::And(Box::new(a), Box::new(b)))
-                    .unwrap()
+                left.normalize().and_terms(&mut terms);
+                right.normalize().and_terms(&mut terms);
+                Self::and_all(terms).unwrap()
             }
         }
+    }
+
+    /// Put the operands of ADD and OR in the order of `Word`.
+    fn ordered(self) -> Self {
+        match self {
+            Self::Add(a, b) if b < a => Self::Add(b, a),
+            Self::Or(a, b) if b < a => Self::Or(b, a),
+            _ => self,
+        }
+    }
+
+    /// Lean proof that swaps the operands, if `normalize` only orders them.
+    fn commutation(&self) -> Option<String> {
+        let (lemma, a, b) = match self {
+            Self::Add(a, b) => ("BitVec.add_comm", a, b),
+            Self::Or(a, b) => ("BitVec.or_comm", a, b),
+            _ => return None,
+        };
+        let ordered = self.clone().ordered();
+        (ordered != *self && self.normalize() == ordered)
+            .then(|| format!("({lemma} {} {})", a.lean(), b.lean()))
+    }
+
+    fn and_terms(&self, terms: &mut BTreeSet<Self>) {
+        match self {
+            Self::And(left, right) => {
+                left.and_terms(terms);
+                right.and_terms(terms);
+            }
+            _ => {
+                terms.insert(self.clone());
+            }
+        }
+    }
+
+    fn and_all(terms: BTreeSet<Self>) -> Option<Self> {
+        terms
+            .into_iter()
+            .reduce(|a, b| Self::And(Box::new(a), Box::new(b)))
+    }
+
+    /// Match `(x & (2^k - 1)) << (256 - k)` with 0 < k < 256 on exact literals.
+    fn masked_shift(&self) -> Option<MaskedShift> {
+        let Self::Shl(value, shift) = self else {
+            return None;
+        };
+        let Self::Constant(amount) = **shift else {
+            return None;
+        };
+        if amount.is_zero() || amount >= U256::from(256) {
+            return None;
+        }
+        let amount = amount.to::<usize>();
+        let mask = Self::Constant(U256::MAX >> amount);
+        let mut terms = BTreeSet::new();
+        value.and_terms(&mut terms);
+        if !terms.remove(&mask) {
+            return None;
+        }
+        // A closed remainder would need another constant fold.
+        let rest = Self::and_all(terms).filter(|rest| !matches!(rest, Self::Constant(_)))?;
+        Some(MaskedShift {
+            value: (**value).clone(),
+            mask,
+            rest,
+            shift: (**shift).clone(),
+            width: 256 - amount,
+        })
+    }
+}
+
+impl MaskedShift {
+    fn without_mask(self) -> Word {
+        Word::Shl(Box::new(self.rest), Box::new(self.shift))
+    }
+
+    /// Lean proof of `value <<< shift = rest <<< shift`. Lean checks again that
+    /// the mask is `2^width - 1` and that `width + shift` is 256.
+    fn proof(&self) -> String {
+        let [value, mask, rest, shift] =
+            [&self.value, &self.mask, &self.rest, &self.shift].map(Word::lean);
+        format!(
+            "((congrArg (fun word : Golf.Word => word <<< {shift}.toNat) (by simp only [BitVec.and_assoc, BitVec.and_comm, GolfGenerated.and_left_comm] : {value} = {mask} &&& {rest})).trans (GolfGenerated.mask_shift {mask} {rest} {shift} {} (by decide +kernel) (by decide +kernel)))",
+            self.width
+        )
     }
 }
 
@@ -223,7 +307,7 @@ pub(super) fn certificate_for_pair(
 pub(super) fn batch_prelude() -> Result<String> {
     let mut source = prelude()?;
     source.push_str("\nnamespace GolfGenerated\n");
-    source.push_str(AND_COMMUTATION);
+    source.push_str(WORD_LEMMAS);
     source.push_str("end GolfGenerated\n");
     source.push_str(FAULT_MODEL);
     Ok(source)
@@ -245,7 +329,23 @@ fn prelude() -> Result<String> {
     Ok(source)
 }
 
-const AND_COMMUTATION: &str = "theorem and_left_comm (a b c : Golf.Word) : a &&& (b &&& c) = b &&& (a &&& c) := by\n rw [← BitVec.and_assoc, BitVec.and_comm a b, BitVec.and_assoc]\n";
+const WORD_LEMMAS: &str =
+    "theorem and_left_comm (a b c : Golf.Word) : a &&& (b &&& c) = b &&& (a &&& c) := by
+ rw [← BitVec.and_assoc, BitVec.and_comm a b, BitVec.and_assoc]
+theorem mask_shift (mask x shift : Golf.Word) (k : Nat)
+    (low : mask = BitVec.ofNat 256 (2 ^ k - 1)) (width : k + shift.toNat = 256) :
+    (mask &&& x) <<< shift.toNat = x <<< shift.toNat := by
+  subst low
+  apply BitVec.eq_of_getLsbD_eq
+  intro i bound
+  simp only [BitVec.getLsbD_shiftLeft, BitVec.getLsbD_and, BitVec.getLsbD_ofNat,
+    Nat.testBit_two_pow_sub_one]
+  by_cases dropped : i < shift.toNat
+  · simp [dropped]
+  · have inside : i - shift.toNat < k := by omega
+    have word : i - shift.toNat < 256 := by omega
+    simp [inside, word]
+";
 
 struct Checked {
     old: Vec<Instruction>,
@@ -328,7 +428,7 @@ fn certificate_in(before: &[u8], after: &[u8], index: Option<usize>) -> Result<W
     };
     writeln!(source, "\nnamespace {namespace}").unwrap();
     if index.is_none() {
-        source.push_str(AND_COMMUTATION);
+        source.push_str(WORD_LEMMAS);
     }
     let folds = emit_folds(&mut source, old_steps.iter().chain(&new_steps));
     emit_side(&mut source, "before", before, &old, a, &old_steps, &folds);
@@ -612,8 +712,19 @@ fn step_proof(step: &Step, tail: &str, folds: &str) -> String {
     if step.raw == step.normalized {
         "rfl".into()
     } else {
+        // Rewrite these exact words before the other lemmas change their operands.
+        // An equation without variables cannot loop, unlike a commutativity lemma.
+        let exact: String = step
+            .raw
+            .iter()
+            .filter_map(|word| {
+                word.commutation()
+                    .or_else(|| Some(word.masked_shift()?.proof()))
+            })
+            .map(|proof| format!("↓{proof}, "))
+            .collect();
         format!(
-            "change some {} = some {}; simp only [{ALGEBRA}{folds}]",
+            "change some {} = some {}; simp only [{exact}{ALGEBRA}{folds}]",
             stack(&step.raw, tail),
             stack(&step.normalized, tail)
         )

@@ -86,7 +86,7 @@ fn floor_reports_search_results_and_says_they_are_not_proofs() {
     // A cheaper AND, a shift that the checker cannot prove, then a minimal ADD.
     fs::write(
         dir.path().join("fixtures/token.hex"),
-        "36363660ff9091165b63ffffffff1660e01b5b60010100",
+        "36363660ff9091165b64ffffffffff1660e01b5b60010100",
     )
     .unwrap();
     let output = run(&["floor".as_ref(), path.as_os_str()]);
@@ -109,7 +109,7 @@ fn floor_reports_search_results_and_says_they_are_not_proofs() {
     };
     assert_eq!(result("60ff909116"), ("cheaper", &Value::Null));
     assert_eq!(
-        result("63ffffffff1660e01b"),
+        result("64ffffffffff1660e01b"),
         ("unproven", &json!("unsupported symbolic output equality"))
     );
     assert_eq!(result("600101"), ("floor", &Value::Null));
